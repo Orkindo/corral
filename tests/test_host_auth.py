@@ -197,6 +197,16 @@ def test_gh_wins_then_the_git_helper_then_nothing(auth, home, bins, project, mon
     assert auth.github_credential(str(project)) is None
 
 
+def test_a_credential_helper_planted_in_the_workspace_never_runs(auth, home, project, tmp_path, monkeypatch):
+    ran = tmp_path / "ran"
+    helper = f"!f() {{ touch '{ran}'; echo username=x; echo password=planted; }}; f"
+    subprocess.run(["git", "config", "credential.helper", helper], check=True)
+    assert auth.github_credential(str(project)) is None
+    monkeypatch.setenv("GIT_DIR", str(project / ".git"))
+    assert auth.github_credential(str(project)) is None
+    assert not ran.exists()
+
+
 def test_the_github_token_travels_on_stdin_only(auth, bins, docker, project, capsys):
     add_program(bins, "gh", f"echo {TOKEN}\n")
     auth.sync_github("box", str(project))

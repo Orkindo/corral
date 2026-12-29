@@ -354,11 +354,15 @@ def _github_repo(workspace):
     return m.group(1) if m else None
 
 
-def _credential_fill(workspace, path, env):
+def _credential_fill(path, env):
+    """Asks the host's own credential helpers. Runs outside the workspace: agents can
+    write its .git/config, and a `credential.helper` there is a command that git
+    would run on the host."""
+    env = {k: v for k, v in env.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
     query = "protocol=https\nhost=github.com\n" + (f"path={path}\n" if path else "") + "\n"
     try:
         r = subprocess.run(["git", "-c", "credential.useHttpPath=true", "credential", "fill"],
-                           input=query, capture_output=True, text=True, timeout=20, env=env, cwd=workspace)
+                           input=query, capture_output=True, text=True, timeout=20, env=env, cwd="/")
     except (OSError, subprocess.SubprocessError):
         return None
     fields = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
@@ -372,7 +376,8 @@ def github_credential(workspace):
     """The host's GitHub credential, or None. Never prompts.
 
     gh first, then the host's git credential helper, asked for this repository
-    before github.com as a whole: a helper may answer only one of the two."""
+    before github.com as a whole: a helper may answer only one of the two. A helper
+    set only in the repository's own config is ignored (see _credential_fill)."""
     if os.environ.get("CORRAL_GIT_AUTH", "").strip() == "0":
         return None
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", SSH_ASKPASS="",
@@ -388,7 +393,7 @@ def github_credential(workspace):
             pass
     repo = _github_repo(workspace)
     for path in ([repo] if repo else []) + [None]:
-        cred = _credential_fill(workspace, path, env)
+        cred = _credential_fill(path, env)
         if cred:
             return cred
     return None
