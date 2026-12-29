@@ -1,0 +1,23 @@
+{
+  "name": "corral",
+  "image": "corral:latest",
+  "runArgs": ["--init", "--cap-add=NET_ADMIN", "--cap-add=NET_RAW"],
+  "remoteUser": "node",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=corral-history-${devcontainerId},target=/commandhistory,type=volume",
+    "source=corral-claude-${devcontainerId},target=/home/node/.claude,type=volume",
+    "source=corral-codex-${devcontainerId},target=/home/node/.codex,type=volume",
+    "source=corral-ssh-${devcontainerId},target=/home/node/.ssh,type=volume",
+    "source=corral-gh-${devcontainerId},target=/home/node/.config/gh,type=volume"
+  ],
+  "postStartCommand": "sudo /opt/corral/init-firewall.sh && /opt/corral/init-box.sh",
+  "waitFor": "postStartCommand",
+  "customizations": {
+    "vscode": {
+      "extensions": ["anthropic.claude-code", "openai.chatgpt"],
+      "settings": { "terminal.integrated.defaultProfile.linux": "zsh" }
+    }
+  }
+}

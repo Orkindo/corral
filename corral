@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""corral: run Claude Code and Codex in a fenced-in box, on any project.
+
+Standard library only (Python 3.8+), because it runs on the host."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+import host_auth  # noqa: E402
+
+CONFIG_NAME = "corral.json"
+BOX = host_auth.BOX
+HOSTNAME = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
+ALLOW = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(/\d{1,2})?$")
+
+USAGE = """\
+corral                   build if needed, start the box and open a shell in it
+corral up                the same, without the shell
+corral exec CMD...       run a command in the running box
+corral down              remove the box (logins, history and settings are kept)
+corral down --volumes    remove those too
+corral status            list every box on this machine
+corral build             rebuild the image (--no-cache for the newest agents)
+
+The workspace is the git repository you are in, or the current directory.
+A second `corral` in the same workspace opens another shell in the same box.
+"""
+
+
+def die(text):
+    sys.exit(f"corral: {text}")
+
+
+def say(text):
+    print(f"\033[32m{text}\033[0m" if sys.stdout.isatty() else text, flush=True)
+
+
+def docker(*args, **kw):
+    return subprocess.run(["docker", *args], **kw)
+
+
+def docker_out(*args):
+    r = docker(*args, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+# --- Workspace and config --------------------------------------------------------
+
+def find_workspace(given):
+    if given:
+        path = Path(given).expanduser().resolve()  # make passes ~ unexpanded
+        if not path.is_dir():
+            die(f"{given} is not a directory")
+    else:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True) \
+            if shutil.which("git") else None
+        path = Path(r.stdout.strip() if r and r.returncode == 0 else os.getcwd()).resolve()
+    home = Path.home().resolve()
+    if path == home or path in home.parents:
+        die(f"refusing to mount {path}: that would hand the box your whole home directory. "
+            "Run corral inside a project.")
+    return path
+
+
+def names_for(workspace):
+    """Names derived from the path, so every checkout has its own box and volumes."""
+    slug = re.sub(r"[^a-z0-9]+", "-", workspace.name.lower()).strip("-")[:30] or "workspace"
+    return f"corral-{slug}-{hashlib.sha1(str(workspace).encode()).hexdigest()[:8]}"
+
+
+def volumes_for(name):
+    return {
+        f"{name}-history": "/commandhistory",
+        f"{name}-claude": "/home/node/.claude",
+        f"{name}-codex": "/home/node/.codex",
+        f"{name}-ssh": "/home/node/.ssh",
+        f"{name}-gh": "/home/node/.config/gh",
+    }
+
+
+def load_config(workspace):
+    config = {"allow": [], "networks": [], "hosts": {}}
+    path = workspace / CONFIG_NAME
+    if not path.is_file():
+        return config
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        die(f"{path} is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        die(f"{path} must be a JSON object")
+    unknown = sorted(set(data) - set(config))
+    if unknown:
+        die(f"{path}: unknown key {', '.join(unknown)} (known: {', '.join(config)})")
+    config.update(data)
+    for key in ("allow", "networks"):
+        if not isinstance(config[key], list) or not all(isinstance(v, str) for v in config[key]):
+            die(f"{path}: \"{key}\" must be a list of strings")
+    if not isinstance(config["hosts"], dict):
+        die(f"{path}: \"hosts\" must map a hostname to a container name or IP")
+    for name, target in config["hosts"].items():
+        if not HOSTNAME.match(name) or not isinstance(target, str) or not HOSTNAME.match(target):
+            die(f"{path}: invalid entry in \"hosts\": {name} -> {target}")
+    for name in config["networks"]:
+        if not HOSTNAME.match(name):
+            die(f"{path}: invalid network name: {name}")
+    return config
+
+
+# --- Image -----------------------------------------------------------------------
+
+def image_tag():
+    """The tag is a hash of image/, so editing anything there rebuilds by itself."""
+    digest = hashlib.sha256()
+    for path in sorted((HERE / "image").rglob("*")):
+        if path.is_file():
+            digest.update(str(path.relative_to(HERE)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return f"corral:{digest.hexdigest()[:12]}"
+
+
+def build(no_cache=False):
+    tag = image_tag()
+    say(f"Building {tag} (the first time takes several minutes)...")
+    cmd = ["build", "-t", tag, "-t", "corral:latest"] + (["--no-cache", "--pull"] if no_cache else [])
+    rc = docker(*cmd, str(HERE / "image"), env=dict(os.environ, DOCKER_BUILDKIT="1")).returncode
+    if rc:
+        die(f"the image build failed (docker exited {rc})")
+    return tag
+
+
+def ensure_image():
+    tag = image_tag()
+    return tag if docker_out("image", "inspect", "-f", "{{.Id}}", tag) else build()
+
+
+# --- Box -------------------------------------------------------------------------
+
+def is_running(name):
+    return docker_out("inspect", "-f", "{{.State.Running}}", name) == "true"
+
+
+def firewall_active(name):
+    """Asks the kernel, not a label: a box restarted by hand has lost its rules."""
+    return "-P OUTPUT DROP" in docker_out("exec", "-u", "root", name, "iptables", "-S", "OUTPUT")
+
+
+def host_timezone():
+    if os.environ.get("TZ"):
+        return os.environ["TZ"]
+    target = os.path.realpath("/etc/localtime")
+    return target.split("zoneinfo/", 1)[1] if "zoneinfo/" in target else "UTC"
+
+
+def audio_args():
+    """The host's PulseAudio/PipeWire socket, for Claude Code's /voice. Mounted at
+    the same path as on the host; [] on a machine without one."""
+    pulse = f"/run/user/{os.getuid()}/pulse"
+    if not os.path.exists(f"{pulse}/native"):
+        return []
+    args = ["-v", f"{pulse}:{pulse}", "-e", f"PULSE_SERVER=unix:{pulse}/native",
+            "-e", f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}", "-e", "AUDIODRIVER=pulseaudio"]
+    cookie = os.path.expanduser("~/.config/pulse/cookie")
+    if os.path.isfile(cookie):
+        # Not under the box's ~/.config: Docker would create the parent as root.
+        args += ["-v", f"{cookie}:/var/lib/corral-pulse-cookie:ro",
+                 "-e", "PULSE_COOKIE=/var/lib/corral-pulse-cookie"]
+    return args
+
+
+def mkcert_args():
+    """Only the public root certificate. The same directory holds the CA's private
+    key, which could forge any site for this machine's browsers."""
+    if not shutil.which("mkcert"):
+        return []
+    r = subprocess.run(["mkcert", "-CAROOT"], capture_output=True, text=True)
+    cert = os.path.join(r.stdout.strip(), "rootCA.pem")
+    return ["-v", f"{cert}:/host-mkcert/rootCA.pem:ro"] if r.returncode == 0 and os.path.isfile(cert) else []
+
+
+def git_identity():
+    args = []
+    for key, var in (("user.name", "GIT_AUTHOR_NAME"), ("user.email", "GIT_AUTHOR_EMAIL")):
+        r = subprocess.run(["git", "config", "--global", key], capture_output=True, text=True) \
+            if shutil.which("git") else None
+        if r and r.stdout.strip():
+            args += ["-e", f"{var}={r.stdout.strip()}"]
+    return args
+
+
+def create(name, image, workspace, config, allow, no_firewall):
+    networks = []
+    for network in config["networks"]:
+        if docker_out("network", "inspect", "-f", "{{.Id}}", network):
+            networks.append(network)
+        else:
+            host_auth.warn(f"Docker network {network} does not exist, so it is not joined. Start your "
+                           "project first, then run `corral down` and `corral`.")
+    if platform.system() == "Linux" and os.getuid() != host_auth.NODE_UID:
+        host_auth.warn(f"your uid is {os.getuid()} and the box's user is {host_auth.NODE_UID}: files in "
+                       "the workspace may not be writable in the box, and host logins are not shared.")
+    volumes = [arg for volume, target in volumes_for(name).items() for arg in ("-v", f"{volume}:{target}")]
+    command = [
+        "run", "-d", "--init", "--name", name, "--label", f"corral.workspace={workspace}",
+        # For the firewall, which root sets up. The agents run as `node`, without them.
+        "--cap-add=NET_ADMIN", "--cap-add=NET_RAW",
+        *(["--network", networks[0]] if networks else []),
+        "-v", f"{workspace}:/workspace",
+        *volumes, *mkcert_args(), *audio_args(), *host_auth.docker_args(),
+        "-e", f"TZ={host_timezone()}",
+        image,
+    ]
+    say(f"Starting {name}...")
+    if docker(*command, stdout=subprocess.DEVNULL).returncode:
+        docker("rm", "-f", name, capture_output=True)
+        die("docker could not start the box")
+    for network in networks[1:]:
+        docker("network", "connect", network, name)
+    if no_firewall:
+        say("WARNING: no firewall. This box can reach the whole internet.")
+    else:
+        extra = config["allow"] + allow
+        say("Applying the firewall" + (f" (extra hosts: {', '.join(extra)})" if extra else "") + "...")
+        if docker("exec", "-u", "root", "-e", "EXTRA_ALLOWED_DOMAINS=" + " ".join(extra),
+                  name, f"{BOX}/init-firewall.sh").returncode:
+            docker("rm", "-f", name, capture_output=True)
+            die("the firewall could not be applied, so the box was removed. Fix the cause above, "
+                "or use --no-firewall to run without one.")
+    docker("exec", *git_identity(), name, f"{BOX}/init-box.sh")
+
+
+def up(workspace, allow, no_firewall):
+    name, config = names_for(workspace), load_config(workspace)
+    for host in config["allow"] + allow:
+        if not ALLOW.match(host):
+            die(f"not a hostname, IPv4 address or range: {host}")
+    image = ensure_image()
+    if is_running(name) and not host_auth.drop_if_stale(name):
+        fenced = firewall_active(name)
+        if not fenced and not no_firewall:
+            die("this box is running WITHOUT a firewall. Run `corral down` and `corral` to get one, "
+                "or pass --no-firewall to use it as it is.")
+        say(f"{name} is already running" + ("" if fenced else " (no firewall)"))
+        if allow or (no_firewall and fenced):
+            host_auth.warn("firewall options only apply to a new box: run `corral down` first.")
+        if docker_out("inspect", "-f", "{{.Image}}", name) != docker_out("image", "inspect", "-f", "{{.Id}}", image):
+            host_auth.warn("this box runs an older image: `corral down` and `corral` move it to the new one.")
+    else:
+        docker("rm", "-f", name, capture_output=True)
+        create(name, image, workspace, config, allow, no_firewall)
+    hosts = " ".join(f"{host}={target}" for host, target in config["hosts"].items())
+    docker("exec", "-u", "root", "-e", f"EXTRA_HOSTS={hosts}", name, f"{BOX}/init-hosts.sh")
+    host_auth.sync(name, str(workspace))
+    return name
+
+
+def shell(name):
+    try:
+        return docker("exec", "-it", name, "zsh").returncode
+    finally:
+        host_auth.sync_macos(name, export_only=True)
+
+
+def down(name, volumes):
+    existed = docker("rm", "-f", name, capture_output=True, text=True)
+    # Older Docker versions fail on a missing container, newer ones only say so.
+    gone = existed.returncode != 0 or "No such container" in existed.stderr
+    say(f"{name} was not there" if gone else f"{name} removed")
+    if volumes:
+        found = [v for v in volumes_for(name) if docker_out("volume", "inspect", "-f", "{{.Name}}", v)]
+        if found and docker("volume", "rm", *found, stdout=subprocess.DEVNULL).returncode == 0:
+            say("Removed its logins, history and settings")
+
+
+def main(argv):
+    command = None
+    if "exec" in argv:
+        at = argv.index("exec")
+        argv, command = argv[:at + 1], argv[at + 1:]
+    parser = argparse.ArgumentParser(prog="corral", usage=USAGE, add_help=True)
+    parser.add_argument("action", nargs="?", default="enter",
+                        choices=["enter", "up", "exec", "down", "status", "build"])
+    parser.add_argument("--allow", action="append", default=[], metavar="HOST",
+                        help="also allow this host through the firewall (repeatable)")
+    parser.add_argument("--no-firewall", action="store_true", help="start the box with open outbound access")
+    parser.add_argument("--no-update", action="store_true", help="skip `claude update` on entry")
+    parser.add_argument("--no-cache", action="store_true", help="with build: ignore the build cache")
+    parser.add_argument("--volumes", action="store_true", help="with down: delete the box's volumes too")
+    parser.add_argument("--workspace", metavar="DIR", help="the directory to mount")
+    args = parser.parse_args(argv)
+
+    if not shutil.which("docker"):
+        die("docker is not installed, or not on PATH")
+    if args.action == "build":
+        build(args.no_cache)
+        return 0
+    if args.action == "status":
+        return docker("ps", "-a", "--filter", "label=corral.workspace", "--format",
+                      'table {{.Names}}\t{{.Status}}\t{{.Label "corral.workspace"}}').returncode
+    workspace = find_workspace(args.workspace)
+    if args.action == "down":
+        down(names_for(workspace), args.volumes)
+        return 0
+    if args.action == "exec":
+        name = names_for(workspace)
+        if not command:
+            die("exec needs a command, for example: corral exec claude --version")
+        if not is_running(name):
+            die("the box is not running; start it with `corral up`")
+        return docker("exec", "-it" if sys.stdin.isatty() and sys.stdout.isatty() else "-i",
+                      name, *command).returncode
+    name = up(workspace, args.allow, args.no_firewall)
+    if args.action == "up":
+        say(f"{name} is ready")
+        return 0
+    if not args.no_update:
+        docker("exec", name, f"{BOX}/update-claude.sh")
+    return shell(name)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

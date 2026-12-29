@@ -1,0 +1,8 @@
+#!/bin/sh
+# The Playwright MCP server on the image's own Chromium. The absolute path keeps
+# a different playwright in the project's node_modules from being picked up.
+# --isolated: two agents can each have a browser open. --ignore-https-errors:
+# local hostnames often use self-signed certificates.
+chrome=$(node -p "require('/node_modules/playwright').chromium.executablePath()") || exit 1
+exec playwright-mcp --headless --isolated --ignore-https-errors \
+  --output-dir /tmp/playwright-mcp --browser chromium --executable-path "$chrome" "$@"
