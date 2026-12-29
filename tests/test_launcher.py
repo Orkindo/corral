@@ -35,6 +35,22 @@ def test_a_new_box_mounts_the_repository_and_is_fenced(corral, docker, project, 
     assert fence < next(i for i, c in enumerate(order) if "init-box.sh" in c)
 
 
+def test_the_box_gets_the_identity_git_uses_in_the_project(corral, docker, project, home):
+    def identity():
+        corral.main(["up"])
+        args = [c["args"] for c in docker.calls("exec") if c["args"][-1].endswith("init-box.sh")][-1]
+        return [a for a in args if a.startswith("GIT_AUTHOR_")]
+
+    (home / ".gitconfig").write_text("[user]\n\tname = Me\n\temail = me@work.test\n")
+    assert identity() == ["GIT_AUTHOR_NAME=Me", "GIT_AUTHOR_EMAIL=me@work.test"]
+    with (home / ".gitconfig").open("a") as f:
+        f.write(f'[includeIf "gitdir:{project.parent}/"]\n\tpath = personal\n')
+    (home / "personal").write_text("[user]\n\temail = me@home.test\n")
+    assert identity() == ["GIT_AUTHOR_NAME=Me", "GIT_AUTHOR_EMAIL=me@home.test"]
+    subprocess.run(["git", "config", "user.email", "me@project.test"], check=True)
+    assert identity() == ["GIT_AUTHOR_NAME=Me", "GIT_AUTHOR_EMAIL=me@project.test"]
+
+
 def test_two_checkouts_never_share_a_box(corral):
     assert corral.names_for(Path("/a/app")) != corral.names_for(Path("/b/app"))
 
